@@ -107,12 +107,78 @@ func getExeDir() string {
 	return "."
 }
 
-func getCSVPath() string {
+func getCSVPath(mode string) string {
+	if strings.ToLower(strings.TrimSpace(mode)) == "hardcore" {
+		return filepath.Join(getExeDir(), "my_d2_drops_hardcore.csv")
+	}
 	return filepath.Join(getExeDir(), "my_d2_drops.csv")
 }
 
-func readDropsCSV() []DropRecord {
-	path := getCSVPath()
+func getModeStatePath() string {
+	return filepath.Join(getExeDir(), "d2_active_mode.json")
+}
+
+func writePersistedMode(mode string) {
+	cleanMode := "softcore"
+	if strings.ToLower(strings.TrimSpace(mode)) == "hardcore" {
+		cleanMode = "hardcore"
+	}
+	payload := fmt.Sprintf("{\"mode\":\"%s\"}\n", cleanMode)
+	_ = os.WriteFile(getModeStatePath(), []byte(payload), 0644)
+}
+
+func readPersistedMode() string {
+	data, err := os.ReadFile(getModeStatePath())
+	if err != nil {
+		return "softcore"
+	}
+	if strings.Contains(strings.ToLower(string(data)), "hardcore") {
+		return "hardcore"
+	}
+	return "softcore"
+}
+
+// calcActiveFarmingHours sums active farming sessions so offline gaps (work, sleep, days off)
+// do not artificially drag down your Drops / Hour velocity.
+func calcActiveFarmingHours(drops []DropRecord) float64 {
+	if len(drops) == 0 {
+		return 1.0
+	}
+	const layout = "2006-01-02 15:04:05"
+	times := make([]time.Time, 0, len(drops))
+	for _, d := range drops {
+		t, err := time.ParseInLocation(layout, strings.TrimSpace(d.Timestamp), time.Local)
+		if err == nil {
+			times = append(times, t)
+		}
+	}
+	if len(times) == 0 {
+		return 1.0
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+
+	const maxSessionGap = 30 * time.Minute // Gaps > 30m are treated as offline breaks
+	const sessionBuffer = 10 * time.Minute // Warmup/cooldown time credited per session
+
+	activeDuration := sessionBuffer
+	for i := 1; i < len(times); i++ {
+		gap := times[i].Sub(times[i-1])
+		if gap <= maxSessionGap {
+			activeDuration += gap
+		} else {
+			activeDuration += sessionBuffer
+		}
+	}
+
+	hours := activeDuration.Hours()
+	if hours < 0.05 {
+		return 0.05
+	}
+	return hours
+}
+
+func readDropsCSV(mode string) []DropRecord {
+	path := getCSVPath(mode)
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return []DropRecord{}
 	}
@@ -213,28 +279,12 @@ func sortMapToPairs(m map[string]int, limit int) []LocationStat {
 
 func calculateMetrics(drops []DropRecord) MetricsSummary {
 	total := len(drops)
+	hours := calcActiveFarmingHours(drops)
 	var runes, highRunes, wss, keys, puzzle, mirrorsVials, bossUber, mapCraft int
 	locMap := make(map[string]int)
 	locRunes := make(map[string]int)
 	locWSS := make(map[string]int)
 	runeCounts := make(map[string]int)
-
-	firstTime := time.Now()
-	lastTime := time.Now()
-
-	if total > 0 {
-		if t, err := time.Parse("2006-01-02 15:04:05", drops[len(drops)-1].Timestamp); err == nil {
-			firstTime = t
-		}
-		if t, err := time.Parse("2006-01-02 15:04:05", drops[0].Timestamp); err == nil {
-			lastTime = t
-		}
-	}
-
-	hours := lastTime.Sub(firstTime).Hours()
-	if hours < 0.25 {
-		hours = 0.25
-	}
 
 	for _, d := range drops {
 		// Check MatchedItem primarily so OCR noise in RawLine doesn't trigger a second match
@@ -817,6 +867,10 @@ const dashboardHTML = `<!DOCTYPE html>
     D2DropManager
   </h1>
   <div style="display:flex; align-items:center; gap: 12px; flex-wrap: wrap;">
+    <select id="modeSelect" class="theme-select" onchange="setMode(this.value)" title="Switch between Softcore and Hardcore drop logs">
+      <option value="softcore">Mode: Softcore (my_d2_drops.csv)</option>
+      <option value="hardcore">Mode: Hardcore (my_d2_drops_hardcore.csv)</option>
+    </select>
     <select id="themeSelect" class="theme-select" onchange="setTheme(this.value)" title="Select UI Theme">
       <option value="neon">Theme: Neon Matrix (Default)</option>
       <option value="sanctuary">Theme: Sanctuary Slate</option>
@@ -1083,16 +1137,27 @@ const dashboardHTML = `<!DOCTYPE html>
     await refresh();
   }
 
+  let currentMode = 'softcore';
+  try { currentMode = localStorage.getItem('d2_drop_mode') || 'softcore'; } catch (e) {}
+
+  function setMode(mode) {
+    currentMode = (mode === 'hardcore') ? 'hardcore' : 'softcore';
+    try { localStorage.setItem('d2_drop_mode', currentMode); } catch (e) {}
+    const sel = document.getElementById('modeSelect');
+    if (sel && sel.value !== currentMode) sel.value = currentMode;
+    fetch('/api/status?mode=' + encodeURIComponent(currentMode)).catch(() => {});
+    refresh();
+  }
+    
   async function refresh() {
     try {
-      const res = await fetch('/api/status');
+      const res = await fetch('/api/status?mode=' + encodeURIComponent(currentMode));
       if (!res.ok) return;
       const data = await res.json();
 
       const badge = document.getElementById('statusBadge');
       const btnStart = document.getElementById('btnStart');
       const btnStop = document.getElementById('btnStop');
-
       if (data.running) {
         badge.textContent = 'Running';
         badge.className = 'badge running';
@@ -1217,13 +1282,19 @@ func main() {
 		_, _ = w.Write([]byte(dashboardHTML))
 	})
 	mux.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.Dir(getExeDir()))))
-
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		mode := r.URL.Query().Get("mode")
+		if mode != "hardcore" && mode != "softcore" {
+			mode = readPersistedMode()
+		} else {
+			writePersistedMode(mode)
+		}
 		state.mu.Lock()
-		drops := readDropsCSV()
+		drops := readDropsCSV(mode)
 		metrics := calculateMetrics(drops)
 		resp := map[string]interface{}{
 			"running": state.running,
+			"mode":    mode,
 			"logs":    state.logs,
 			"log_seq": state.logSeq,
 			"drops":   drops,
